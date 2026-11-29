@@ -2,8 +2,8 @@ import asyncio
 import html
 import logging
 import os
+import random
 import re
-import time
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -21,7 +21,6 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ALLOWED_USERS_RAW = os.getenv("ALLOWED_USER_IDS", "").strip()
 ALLOWED_USER_IDS = (
     {int(uid.strip()) for uid in ALLOWED_USERS_RAW.split(",") if uid.strip().isdigit()}
@@ -29,12 +28,41 @@ ALLOWED_USER_IDS = (
     else set()
 )
 
-if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
-    raise ValueError("يرجى تعيين TELEGRAM_BOT_TOKEN و GEMINI_API_KEY في ملف .env أو متغيرات البيئة.")
 
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+def load_gemini_keys() -> list[str]:
+    """تحميل حتى 3 مفاتيح (أو أكثر) سواء بشكل منفصل أو مفصولة بفاصلة."""
+    raw_keys = []
+    for var_name in ("GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEY"):
+        val = os.getenv(var_name, "").strip()
+        if val:
+            raw_keys.append(val)
+
+    multi_val = os.getenv("GEMINI_API_KEYS", "").strip()
+    if multi_val:
+        raw_keys.extend(k.strip() for k in multi_val.split(",") if k.strip())
+
+    # إزالة التكرار مع الحفاظ على الترتيب
+    unique_keys = list(dict.fromkeys(raw_keys))
+    return unique_keys
+
+
+GEMINI_KEYS = load_gemini_keys()
+
+if not TELEGRAM_BOT_TOKEN or not GEMINI_KEYS:
+    raise ValueError(
+        "يرجى تعيين TELEGRAM_BOT_TOKEN ومفتاح واحد على الأقل من GEMINI_API_KEY_1 / 2 / 3 في متغيرات البيئة."
+    )
+
+GEMINI_CLIENTS = [genai.Client(api_key=k) for k in GEMINI_KEYS]
+active_key_idx = 0
+
 PRIMARY_MODEL = "gemini-4-hydrogen"
 FALLBACK_MODEL = "gemini-3.8-flash"
+
+# إعدادات الانتظار المعقول بدون Spam
+MAX_SERVER_WAIT_ATTEMPTS = 10   # أقصى عدد محاولات للانتظار عند زحمة 503
+BASE_BACKOFF_SECONDS = 8        # أول انتظار ~8 ثوانٍ ثم يتضاعف
+MAX_BACKOFF_SECONDS = 60        # أقصى مدة بين كل محاولة وأخرى (دقيقة واحدة)
 
 SYSTEM_PROMPT = """أنت محرّر ومُنسّق نصوص دراسية وطبيّة لتطبيق تليجرام.
 مهمتك الوحيدة هي إعادة تنسيق الرسالة المرسلة لك وإخراجها بصيغة Telegram HTML جاهزة للنشر، مع الالتزام الصارم بالقواعد التالية:
@@ -117,8 +145,8 @@ def split_long_message(text: str, max_len: int = 4000) -> list[str]:
     return chunks
 
 
-def _call_model(model_id: str, raw_text: str) -> str:
-    response = gemini_client.models.generate_content(
+def _call_model_sync(client: genai.Client, model_id: str, raw_text: str) -> str:
+    response = client.models.generate_content(
         model=model_id,
         contents=raw_text,
         config=types.GenerateContentConfig(
@@ -129,31 +157,98 @@ def _call_model(model_id: str, raw_text: str) -> str:
     return response.text or ""
 
 
-def format_with_gemini(raw_text: str) -> str:
+def _classify_error(err_text: str) -> str:
+    upper = err_text.upper()
+    if "429" in upper or "RESOURCE_EXHAUSTED" in upper or "QUOTA" in upper:
+        return "quota"
+    if (
+        "503" in upper
+        or "UNAVAILABLE" in upper
+        or "HIGH DEMAND" in upper
+        or "OVERLOADED" in upper
+        or "500" in upper
+        or "INTERNAL" in upper
+        or "TIMED OUT" in upper
+        or "TIMEOUT" in upper
+    ):
+        return "overload"
+    if "API_KEY_INVALID" in upper or "API KEY NOT VALID" in upper or "403" in upper or "PERMISSION_DENIED" in upper:
+        return "bad_key"
+    return "other"
+
+
+async def format_with_gemini(raw_text: str, notify_waiting=None) -> str:
+    global active_key_idx
+    total_keys = len(GEMINI_CLIENTS)
     last_error = None
 
-    # 1. محاولة الاتصال بنموذج gemini-4-hydrogen حتى 3 مرات عند وجود ضغط 503
-    for attempt in range(3):
+    # 1. المحاولة مع النموذج الأساسي (gemini-4-hydrogen) مع تدوير المفاتيح والانتظار المعقول
+    for attempt in range(MAX_SERVER_WAIT_ATTEMPTS):
+        quota_exhausted_all_keys = True
+        saw_overload = False
+
+        for offset in range(total_keys):
+            idx = (active_key_idx + offset) % total_keys
+            client = GEMINI_CLIENTS[idx]
+
+            try:
+                result = await asyncio.to_thread(_call_model_sync, client, PRIMARY_MODEL, raw_text)
+                active_key_idx = idx
+                return result
+            except Exception as exc:
+                last_error = exc
+                kind = _classify_error(str(exc))
+
+                if kind == "quota":
+                    logger.warning("Key #%d hit quota (429) on %s. Switching key...", idx + 1, PRIMARY_MODEL)
+                    continue
+                elif kind == "bad_key":
+                    logger.error("Key #%d is invalid/unauthorized (403). Skipping...", idx + 1)
+                    continue
+                elif kind == "overload":
+                    # لا نرسل طلبات لجميع المفاتيح في نفس الثانية لتجنب الـ spam
+                    quota_exhausted_all_keys = False
+                    saw_overload = True
+                    active_key_idx = (idx + 1) % total_keys
+                    logger.warning(
+                        "%s overloaded (attempt %d/%d, key #%d).",
+                        PRIMARY_MODEL,
+                        attempt + 1,
+                        MAX_SERVER_WAIT_ATTEMPTS,
+                        idx + 1,
+                    )
+                    break
+                else:
+                    raise
+
+        if attempt < MAX_SERVER_WAIT_ATTEMPTS - 1:
+            wait_sec = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** min(attempt, 4)))
+            wait_sec += random.uniform(1.0, 4.0)  # تشتيت بسيط لمنع تزامن الطلبات
+
+            if notify_waiting:
+                if saw_overload:
+                    await notify_waiting(
+                        "⏳ سيرفر Gemini مزدحم حالياً، سأنتظر وأعيد المحاولة بشكل متباعد وهادئ حتى تصل رسالتك..."
+                    )
+                elif quota_exhausted_all_keys:
+                    await notify_waiting(
+                        "⏳ تم بلوغ حد الطلبات المؤقت لجميع المفاتيح، سأنتظر قليلاً ثم أعيد المحاولة تلقائياً..."
+                    )
+
+            logger.info("Waiting %.1fs before retry %d/%d...", wait_sec, attempt + 2, MAX_SERVER_WAIT_ATTEMPTS)
+            await asyncio.sleep(wait_sec)
+
+    # 2. إذا استمر الازدحام بعد انتهاء جميع محاولات الانتظار، جرّب النموذج الاحتياطي عبر المفاتيح
+    logger.warning("Exhausted retries on %s; trying fallback %s...", PRIMARY_MODEL, FALLBACK_MODEL)
+    for offset in range(total_keys):
+        idx = (active_key_idx + offset) % total_keys
         try:
-            return _call_model(PRIMARY_MODEL, raw_text)
+            return await asyncio.to_thread(_call_model_sync, GEMINI_CLIENTS[idx], FALLBACK_MODEL, raw_text)
         except Exception as exc:
             last_error = exc
-            err_text = str(exc)
-            if "503" in err_text or "UNAVAILABLE" in err_text or "429" in err_text:
-                logger.warning(
-                    "%s overloaded (attempt %d/3): %s",
-                    PRIMARY_MODEL,
-                    attempt + 1,
-                    err_text,
-                )
-                if attempt < 2:
-                    time.sleep(2 * (attempt + 1))
-            else:
-                raise
+            logger.warning("Fallback %s failed on key #%d: %s", FALLBACK_MODEL, idx + 1, exc)
 
-    # 2. الانتقال للنموذج الاحتياطي المجاني إذا استمر الضغط على hydrogen
-    logger.warning("Falling back to %s due to: %s", FALLBACK_MODEL, last_error)
-    return _call_model(FALLBACK_MODEL, raw_text)
+    raise last_error or RuntimeError("تعذّر الحصول على استجابة من جميع المفاتيح والنماذج.")
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -176,9 +271,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     raw_text = update.message.text
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
 
+    status_msg = None
+
+    async def notify_waiting(notice: str) -> None:
+        nonlocal status_msg
+        if status_msg is None:
+            try:
+                status_msg = await update.message.reply_text(notice)
+            except Exception:
+                pass
+
     try:
-        formatted_raw = await asyncio.to_thread(format_with_gemini, raw_text)
+        formatted_raw = await format_with_gemini(raw_text, notify_waiting=notify_waiting)
         formatted_html = sanitize_telegram_html(formatted_raw)
+
+        if status_msg is not None:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+            status_msg = None
 
         for chunk in split_long_message(formatted_html):
             try:
@@ -189,15 +301,30 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await update.message.reply_text(html.unescape(plain))
     except Exception as exc:
         logger.exception("Error while formatting message")
+        if status_msg is not None:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
         await update.message.reply_text(f"حدث خطأ أثناء المعالجة:\n{exc}")
 
 
 def main() -> None:
-    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(True)
+        .build()
+    )
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    logger.info("Bot is running (primary: %s, fallback: %s)...", PRIMARY_MODEL, FALLBACK_MODEL)
+    logger.info(
+        "Bot is running with %d Gemini key(s) (primary: %s, fallback: %s)...",
+        len(GEMINI_CLIENTS),
+        PRIMARY_MODEL,
+        FALLBACK_MODEL,
+    )
     app.run_polling(drop_pending_updates=True)
 
 
