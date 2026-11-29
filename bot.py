@@ -3,6 +3,7 @@ import html
 import logging
 import os
 import re
+import time
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -32,7 +33,8 @@ if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
     raise ValueError("يرجى تعيين TELEGRAM_BOT_TOKEN و GEMINI_API_KEY في ملف .env أو متغيرات البيئة.")
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
-MODEL_ID = "gemini-4-hydrogen"
+PRIMARY_MODEL = "gemini-4-hydrogen"
+FALLBACK_MODEL = "gemini-3.8-flash"
 
 SYSTEM_PROMPT = """أنت محرّر ومُنسّق نصوص دراسية وطبيّة لتطبيق تليجرام.
 مهمتك الوحيدة هي إعادة تنسيق الرسالة المرسلة لك وإخراجها بصيغة Telegram HTML جاهزة للنشر، مع الالتزام الصارم بالقواعد التالية:
@@ -81,11 +83,9 @@ ALLOWED_HTML_TAGS = (
 def sanitize_telegram_html(text: str) -> str:
     """تنظيف المخرجات من أي كود ماركداون زائد وتأمين وسوم HTML الخاصة بتليجرام."""
     cleaned = text.strip()
-    # إزالة أسوار الكود إن أرجعها النموذج بالخطأ
     cleaned = re.sub(r"^```(?:html)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
 
-    # حماية الوسوم المسموحة مؤقتاً ثم تهريب أي < أو > أو & عشوائي داخل النص
     placeholders = {}
     for idx, tag in enumerate(ALLOWED_HTML_TAGS):
         token = f"__TG_TAG_{idx}__"
@@ -117,9 +117,9 @@ def split_long_message(text: str, max_len: int = 4000) -> list[str]:
     return chunks
 
 
-def format_with_gemini(raw_text: str) -> str:
+def _call_model(model_id: str, raw_text: str) -> str:
     response = gemini_client.models.generate_content(
-        model=MODEL_ID,
+        model=model_id,
         contents=raw_text,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
@@ -127,6 +127,33 @@ def format_with_gemini(raw_text: str) -> str:
         ),
     )
     return response.text or ""
+
+
+def format_with_gemini(raw_text: str) -> str:
+    last_error = None
+
+    # 1. محاولة الاتصال بنموذج gemini-4-hydrogen حتى 3 مرات عند وجود ضغط 503
+    for attempt in range(3):
+        try:
+            return _call_model(PRIMARY_MODEL, raw_text)
+        except Exception as exc:
+            last_error = exc
+            err_text = str(exc)
+            if "503" in err_text or "UNAVAILABLE" in err_text or "429" in err_text:
+                logger.warning(
+                    "%s overloaded (attempt %d/3): %s",
+                    PRIMARY_MODEL,
+                    attempt + 1,
+                    err_text,
+                )
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+            else:
+                raise
+
+    # 2. الانتقال للنموذج الاحتياطي المجاني إذا استمر الضغط على hydrogen
+    logger.warning("Falling back to %s due to: %s", FALLBACK_MODEL, last_error)
+    return _call_model(FALLBACK_MODEL, raw_text)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -170,7 +197,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    logger.info("Bot is running with model %s...", MODEL_ID)
+    logger.info("Bot is running (primary: %s, fallback: %s)...", PRIMARY_MODEL, FALLBACK_MODEL)
     app.run_polling(drop_pending_updates=True)
 
 
