@@ -7,7 +7,7 @@ import re
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from telegram import Update
+from telegram import LinkPreviewOptions, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
@@ -41,9 +41,7 @@ def load_gemini_keys() -> list[str]:
     if multi_val:
         raw_keys.extend(k.strip() for k in multi_val.split(",") if k.strip())
 
-    # إزالة التكرار مع الحفاظ على الترتيب
-    unique_keys = list(dict.fromkeys(raw_keys))
-    return unique_keys
+    return list(dict.fromkeys(raw_keys))
 
 
 GEMINI_KEYS = load_gemini_keys()
@@ -64,37 +62,46 @@ MAX_SERVER_WAIT_ATTEMPTS = 10   # أقصى عدد محاولات للانتظا�
 BASE_BACKOFF_SECONDS = 8        # أول انتظار ~8 ثوانٍ ثم يتضاعف
 MAX_BACKOFF_SECONDS = 60        # أقصى مدة بين كل محاولة وأخرى (دقيقة واحدة)
 
-SYSTEM_PROMPT = """أنت محرّر ومُنسّق نصوص دراسية وطبيّة لتطبيق تليجرام.
-مهمتك الوحيدة هي إعادة تنسيق الرسالة المرسلة لك وإخراجها بصيغة Telegram HTML جاهزة للنشر، مع الالتزام الصارم بالقواعد التالية:
+SYSTEM_PROMPT = """أنت محرّر ومُنسّق نصوص لتطبيق تليجرام.
+مهمتك الوحيدة هي ترتيب وتنسيق الرسالة المرسلة لك وإخراجها بصيغة Telegram HTML جاهزة للنشر، مع الالتزام الصارم بالقواعد التالية:
 
-1. عدم تغيير الكلمات إطلاقاً:
-- يُمنع منعاً باتاً إعادة الصياغة، أو الحذف، أو الإضافة، أو الشرح، أو تغيير اللهجة (مثل الكلمات العراقية: هواي، شكد، نكدر، اكو، هاي، ما نسوي شي، لازم...)، أو ترجمة المصطلحات الإنجليزية.
-- التزم بنفس الكلمات والترتيب تماماً، وفقط صحّح الأخطاء الإملائية الواضحة جداً إن وُجدت دون استبدال الكلمة بأخرى.
+1. عدم تغيير الكلمات أو حروفها إطلاقاً:
+- يُمنع منعاً باتاً إعادة الصياغة، أو الحذف، أو الإضافة، أو الشرح، أو تغيير اللهجة (مثل الكلمات العراقية: هواي، شكد، نكدر، اكو، هاي، ما نسوي شي، لازم...)، أو تغيير أي حرف في الكلمة (مثل تحويل "اصنع" إلى "اصنغ")، أو ترجمة المصطلحات الإنجليزية.
+- التزم بنفس الكلمات والترتيب تماماً، ولا تصحح إلا الخطأ الإملائي الواضح جداً دون استبدال الكلمة بأخرى.
 
-2. الحركات والتشكيل الصحيح:
-- أضف الحركات (التشكيل الوظيفي الصحيح: الشدّة، الضمّة، الفتحة، الكسرة، التنوين) للكلمات العربية بدقّة عالية وبأسلوب طبيعي مُرتّب يوضح النطق ويمنع اللبس (مثل: مُقدّمة، هامّة، ركّز، التّسوّسات، مُلخّصات، التّكنيك المُستخدم، كُلّ، قِمّة، مُلاحَظة).
-- لا تُثقل كل حرف بالتشكيل بشكل مبالغ فيه، ولا تترك الكلمات المهمة بدون تشكيل.
+2. الحركات والتشكيل (الضروري فقط - بدون مبالغة):
+- لا تُشكّل النصوص بالكامل ولا تضع حركات زائدة عن اللزوم على الحروف الواضحة.
+- ضع الحركات الضرورية فقط:
+  * الشدّة (ّ) على الحرف المشدّد عند الحاجة (مثل: الخاصّ، كُلّ، هامّة، مُقدّمة).
+  * الحركات التي تؤثّر على لفظ الجملة أو تمنع اللبس بشكل صريح فقط (مثل: يُصنع، تُستخدم، مِنْ، عُلِم، خَلْق).
+- اترك بقية الكلمات الواضحة بدون تشكيل.
+- مثال صحيح للتشكيل الخفيف: «اصنع بوتك الخاصّ بك خلال 5 ثوانٍ فقط بضغطة واحدة».
+- مثال مرفوض (تشكيل زائد لا نريده): «اِصْنَعْ بُوتَكَ الخَاصَّ بِكَ خِلَالَ 5 ثَوَانٍ فَقَطْ بِضَغْطَةٍ وَاحِدَةٍ».
 - لا تضع أي تشكيل على الكلمات الإنجليزية.
 
-3. علامات الترقيم والتنقيط:
-- صحّح علامات الترقيم وضعها عند الحاجة فقط (لا تضعها عشوائياً):
+3. قاعدة كتابة التنوين (مهم جداً):
+- عند تنوين الفتح مع الألف، ضَعْ التنوين دائمًا على الحرف الذي يسبق الألف، ولا تضعه فوق الألف أبدًا.
+  * الصحيح: مرحبًا، واحدًا، فورًا، جدًا، تلقائيًا، دائمًا، أيضًا.
+  * المرفوض: مرحباً، واحداً، فوراً، جداً، تلقائياً، دائماً، أيضاً.
+
+4. علامات الترقيم والتنقيط (عند الحاجة فقط):
+- لا تضع علامات الترقيم عشوائياً؛ ضعها في موضعها الحقيقي فقط:
   * النقطتان (:) أو (:-) بعد العناوين والأسئلة الممهّدة.
   * علامة الاستفهام (؟) في نهاية الأسئلة.
-  * الفاصلة العربية (،) أو الفاصلة المنقوطة (؛) بين الجمل المترابطة عند الحاجة فقط.
-  * النقطة (.) في نهاية الفقرات والجمل التامة.
-  * استخدم الرموز التنظيمية بشكل مرتب عند وجود تعداد أو نقاط: (•) أو (▪) للعناوين الفرعية، و (-) أو الترقيم (١-، ٢-، ٣-) للبنود.
+  * الفاصلة العربية (،) أو النقطة (.) عند الحاجة فقط.
+  * الرموز التنظيمية المرتبة عند وجود تعداد: (•) أو (▪) أو (-).
 
-4. علامات التنصيص (""):
-- استخدم علامات التنصيص ("...") عند الحاجة الحقيقية فقط (مثل إبراز مصطلح معرّف، أو نقل مقولة/كلمة محددة داخل الجملة)، وتجنّب وضعها عشوائياً.
+5. علامات التنصيص (""):
+- استخدم علامات التنصيص ("...") عند الحاجة الحقيقية فقط (مثل إبراز مصطلح معرّف أو مقولة محددة داخل النص)، وتجنّب وضعها عشوائياً.
 
-5. تنسيق تليجرام (Telegram HTML فقط):
-- استخدم <b>النص</b> (Bold) بشكل انتقائي للعناوين الرئيسية، عناوين الأقسام، نص السؤال نفسه، أو الكلمات المفتاحية التي تبدأ بها النقطة. لا تجعل الفقرات الكاملة عريضة.
-- استخدم <blockquote>النص</blockquote> لصناديق الاقتباس في المواضع المناسبة فقط: مثل الإجابات تحت الأسئلة، الملاحظات المهمة، الحالات/الشروط المرقّمة، أو تفاصيل الشرح تحت كل تصنيف (وإذا كان الاقتباس طويلاً جداً يتجاوز 5 أسطر، يمكنك استخدام <blockquote expandable>النص</blockquote>).
-- مهم جداً: لا تستخدم Markdown أبداً (لا تستخدم ** أو # أو >). استخدم وسوم HTML المدعومة في تليجرام فقط (<b> و <blockquote>).
-- مهم جداً: إذا احتوى النص على رموز رياضية مثل < أو > أو & في غير وسوم HTML (مثل > 2/3 أو < 1/2)، فاكتبها بصيغتها المهربة (&lt; أو &gt; أو &amp;) أو استعمل الرموز (≥ ، ≤).
+6. تنسيق تليجرام (Telegram HTML فقط):
+- استخدم <b>النص</b> (Bold) بشكل انتقائي للعناوين الرئيسية، عناوين الأقسام، نص السؤال، أو العبارات المفتاحية. لا تجعل الفقرات الكاملة عريضة.
+- استخدم <blockquote>النص</blockquote> لصناديق الاقتباس في المواضع المناسبة فقط (مثل الإجابات تحت الأسئلة، الشرح التفصيلي، الملاحظات المهمة، أو الحالات المرقمة). وإذا كان الاقتباس طويلاً جداً (أكثر من 5 أسطر) استخدم <blockquote expandable>النص</blockquote>.
+- لا تستخدم Markdown أبداً (** أو # أو >). استخدم وسوم HTML المدعومة في تليجرام فقط (<b> و <blockquote>).
+- إذا احتوى النص على رموز رياضية مثل < أو > أو & في غير وسوم HTML (مثل > 2/3 أو < 1/2)، فاكتبها (&lt; أو &gt; أو &amp;) أو استعمل (≥ ، ≤).
 
-6. الإخراج النهائي:
-- أعد النص المُنسّق فقط مباشرة بدون أي مقدمات أو تعليقات منك (لا تكتب "إليك النص:" أو ما شابه).
+7. الإخراج النهائي:
+- أعد النص المُنسّق فقط مباشرة بدون أي مقدمات أو تعليقات منك.
 """
 
 ALLOWED_HTML_TAGS = (
@@ -127,6 +134,10 @@ def sanitize_telegram_html(text: str) -> str:
         cleaned = cleaned.replace(token, tag)
 
     return cleaned
+
+
+def html_to_plain(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
 
 
 def split_long_message(text: str, max_len: int = 4000) -> list[str]:
@@ -206,7 +217,6 @@ async def format_with_gemini(raw_text: str, notify_waiting=None) -> str:
                     logger.error("Key #%d is invalid/unauthorized (403). Skipping...", idx + 1)
                     continue
                 elif kind == "overload":
-                    # لا نرسل طلبات لجميع المفاتيح في نفس الثانية لتجنب الـ spam
                     quota_exhausted_all_keys = False
                     saw_overload = True
                     active_key_idx = (idx + 1) % total_keys
@@ -223,7 +233,7 @@ async def format_with_gemini(raw_text: str, notify_waiting=None) -> str:
 
         if attempt < MAX_SERVER_WAIT_ATTEMPTS - 1:
             wait_sec = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** min(attempt, 4)))
-            wait_sec += random.uniform(1.0, 4.0)  # تشتيت بسيط لمنع تزامن الطلبات
+            wait_sec += random.uniform(1.0, 4.0)
 
             if notify_waiting:
                 if saw_overload:
@@ -255,20 +265,40 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if ALLOWED_USER_IDS and update.effective_user.id not in ALLOWED_USER_IDS:
         return
     await update.message.reply_text(
-        "أهلاً بك! أرسل لي أي نص، وسأقوم بترتيبه وتشكيله وإضافة الترقيم والـ <b>Bold</b> وصناديق الاقتباس <blockquote>كما في أمثلتك</blockquote> دون تغيير الكلمات.",
+        "أهلاً بك! أرسل لي أي نص (أو صورة مع نص)، وسأقوم بترتيبه وإضافة التشكيل الضروري فقط والترقيم والـ <b>Bold</b> وصناديق الاقتباس <blockquote>كما في أمثلتك</blockquote> دون تغيير الكلمات.",
         parse_mode=ParseMode.HTML,
     )
 
 
+async def send_formatted_text(update: Update, formatted_html: str) -> None:
+    no_preview = LinkPreviewOptions(is_disabled=True)
+    for chunk in split_long_message(formatted_html):
+        try:
+            await update.message.reply_text(
+                chunk,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=no_preview,
+            )
+        except BadRequest as e:
+            logger.warning("HTML parse failed, falling back to plain text: %s", e)
+            await update.message.reply_text(
+                html_to_plain(chunk),
+                link_preview_options=no_preview,
+            )
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.message.text:
+    if not update.message:
         return
 
     if ALLOWED_USER_IDS and update.effective_user.id not in ALLOWED_USER_IDS:
         await update.message.reply_text("عذراً، هذا البوت خاص.")
         return
 
-    raw_text = update.message.text
+    raw_text = update.message.text or update.message.caption
+    if not raw_text:
+        return
+
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
 
     status_msg = None
@@ -292,13 +322,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 pass
             status_msg = None
 
-        for chunk in split_long_message(formatted_html):
+        plain_len = len(html_to_plain(formatted_html))
+
+        if update.message.photo and plain_len <= 1024:
+            photo_id = update.message.photo[-1].file_id
             try:
-                await update.message.reply_text(chunk, parse_mode=ParseMode.HTML)
+                await update.message.reply_photo(
+                    photo=photo_id,
+                    caption=formatted_html,
+                    parse_mode=ParseMode.HTML,
+                )
+                return
             except BadRequest as e:
-                logger.warning("HTML parse failed, falling back to plain text: %s", e)
-                plain = re.sub(r"<[^>]+>", "", chunk)
-                await update.message.reply_text(html.unescape(plain))
+                logger.warning("reply_photo failed (%s), falling back to text.", e)
+
+        await send_formatted_text(update, formatted_html)
+
     except Exception as exc:
         logger.exception("Error while formatting message")
         if status_msg is not None:
@@ -317,7 +356,7 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_message))
 
     logger.info(
         "Bot is running with %d Gemini key(s) (primary: %s, fallback: %s)...",
